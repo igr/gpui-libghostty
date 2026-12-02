@@ -108,6 +108,23 @@ static void runtime_wakeup(void *userdata) {
     state->wakeup(state->wakeup_userdata);
 }
 
+// Opens a link the user clicked (Command-click by default), as Ghostty's macOS app
+// does: a URL with a scheme opens as it is; anything else is a file path. Without
+// this, Ghostty's fallback opener refuses clicked links on macOS.
+static bool runtime_open_url(ghostty_action_open_url_s open) {
+    if (open.url == NULL || open.len == 0) return false;
+    NSString *text = [[NSString alloc] initWithBytes:open.url
+                                              length:(NSUInteger)open.len
+                                            encoding:NSUTF8StringEncoding];
+    if (text == nil) return false;
+    NSURL *url = [NSURL URLWithString:text];
+    if (url == nil || url.scheme.length == 0) {
+        url = [NSURL fileURLWithPath:text.stringByStandardizingPath];
+    }
+    [text release];
+    return [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
 static bool runtime_action(ghostty_app_t app, ghostty_target_s target, ghostty_action_s action) {
     (void)app;
     if (action.tag == GHOSTTY_ACTION_RENDER &&
@@ -115,6 +132,9 @@ static bool runtime_action(ghostty_app_t app, ghostty_target_s target, ghostty_a
         target.target.surface != NULL) {
         ghostty_surface_draw(target.target.surface);
         return true;
+    }
+    if (action.tag == GHOSTTY_ACTION_OPEN_URL) {
+        return runtime_open_url(action.action.open_url);
     }
     return false;
 }
