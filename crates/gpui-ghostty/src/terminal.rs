@@ -77,6 +77,9 @@ pub struct TerminalOptions {
     pub quiet_login: bool,
     /// Approval policy for protected clipboard operations; absent means deny.
     pub clipboard_approval: Option<ClipboardApprovalCallback>,
+    /// Ghostty configuration lines applied after the colors, for example
+    /// `window-padding-x = 8`. Theme updates keep them.
+    pub extra_config: String,
 }
 
 impl TerminalOptions {
@@ -88,6 +91,7 @@ impl TerminalOptions {
             configuration: TerminalConfiguration::Default,
             quiet_login: false,
             clipboard_approval: None,
+            extra_config: String::new(),
         }
     }
 }
@@ -105,10 +109,20 @@ fn theme_config_contents(theme: &TerminalTheme) -> String {
     )
 }
 
-fn write_theme_config(theme: &TerminalTheme) -> Result<tempfile::NamedTempFile, String> {
+/// The colors of `theme`, if any, then the embedder's `extra` lines.
+fn config_contents(theme: Option<&TerminalTheme>, extra: &str) -> String {
+    let mut contents = theme.map(theme_config_contents).unwrap_or_default();
+    contents.push_str(extra);
+    contents
+}
+
+fn write_config(
+    theme: Option<&TerminalTheme>,
+    extra: &str,
+) -> Result<tempfile::NamedTempFile, String> {
     let mut file = tempfile::NamedTempFile::new()
         .map_err(|error| format!("create temporary Ghostty theme: {error}"))?;
-    file.write_all(theme_config_contents(theme).as_bytes())
+    file.write_all(config_contents(theme, extra).as_bytes())
         .map_err(|error| format!("write temporary Ghostty theme: {error}"))?;
     Ok(file)
 }
@@ -117,6 +131,7 @@ fn write_theme_config(theme: &TerminalTheme) -> Result<tempfile::NamedTempFile, 
 /// update can rebuild the same configuration with new colors.
 pub struct TerminalThemeState {
     load_user_config: bool,
+    extra_config: String,
     file: Option<tempfile::NamedTempFile>,
 }
 
@@ -136,6 +151,12 @@ impl TerminalThemeState {
         })
     }
 
+    /// Replaces the extra configuration lines (see [`TerminalOptions::extra_config`]).
+    /// They apply with the next [`Self::apply`].
+    pub fn set_extra_config(&mut self, extra_config: String) {
+        self.extra_config = extra_config;
+    }
+
     /// Writes `theme` to a file and hands its path to `update`.
     ///
     /// The file outlives the call so `update` can read it, and is only replaced
@@ -146,7 +167,7 @@ impl TerminalThemeState {
         theme: &TerminalTheme,
         update: impl FnOnce(&CStr) -> bool,
     ) -> Result<(), String> {
-        let file = write_theme_config(theme)?;
+        let file = write_config(Some(theme), &self.extra_config)?;
         let path = CString::new(file.path().to_string_lossy().as_bytes())
             .map_err(|_| "temporary Ghostty theme path contains a NUL byte".to_owned())?;
         if !update(path.as_c_str()) {
@@ -174,6 +195,7 @@ pub unsafe fn spawn_surface(
         configuration,
         quiet_login,
         clipboard_approval,
+        extra_config,
     } = options;
     let working_directory =
         CString::new(working_directory.to_string_lossy().as_bytes()).map_err(|_| {
@@ -184,13 +206,16 @@ pub unsafe fn spawn_surface(
         })?;
     let command =
         CString::new(command).map_err(|_| "terminal command contains a NUL byte".to_owned())?;
-    let (load_user_config, theme_config) = match configuration {
+    let (load_user_config, theme) = match configuration {
         TerminalConfiguration::Default => (false, None),
         TerminalConfiguration::UserDefault => (true, None),
-        TerminalConfiguration::Custom(theme) => (false, Some(write_theme_config(&theme)?)),
-        TerminalConfiguration::UserDefaultWithOverride(theme) => {
-            (true, Some(write_theme_config(&theme)?))
-        }
+        TerminalConfiguration::Custom(theme) => (false, Some(theme)),
+        TerminalConfiguration::UserDefaultWithOverride(theme) => (true, Some(theme)),
+    };
+    let theme_config = if theme.is_some() || !extra_config.is_empty() {
+        Some(write_config(theme.as_ref(), &extra_config)?)
+    } else {
+        None
     };
     let theme_config_path = theme_config
         .as_ref()
@@ -216,6 +241,7 @@ pub unsafe fn spawn_surface(
         surface,
         TerminalThemeState {
             load_user_config,
+            extra_config,
             file: theme_config,
         },
     ))
@@ -609,6 +635,7 @@ mod tests {
         );
         let mut state = TerminalThemeState {
             load_user_config: false,
+            extra_config: String::new(),
             file: None,
         };
 
@@ -651,6 +678,7 @@ mod tests {
     fn a_refused_theme_update_keeps_the_running_theme() {
         let mut state = TerminalThemeState {
             load_user_config: true,
+            extra_config: String::new(),
             file: None,
         };
 
@@ -776,13 +804,69 @@ mod tests {
     }
 
     #[test]
+    fn terminal_options_have_no_extra_config_by_default() {
+        assert_eq!(TerminalOptions::new("sh", ".").extra_config, "");
+    }
+
+    #[test]
+    fn extra_config_follows_the_theme() {
+        let theme = TerminalTheme::new(
+            TerminalColor::new(0, 0, 0),
+            TerminalColor::new(255, 255, 255),
+            [TerminalColor::new(0, 0, 0); 16],
+        );
+
+        let config = config_contents(Some(&theme), "window-padding-x = 8\n");
+
+        assert!(config.starts_with("background = #000000\n"));
+        assert!(config.ends_with("palette-generate = true\nwindow-padding-x = 8\n"));
+        assert_eq!(
+            config_contents(None, "window-padding-x = 8\n"),
+            "window-padding-x = 8\n"
+        );
+    }
+
+    #[test]
+    fn theme_updates_keep_the_extra_config() {
+        let theme = TerminalTheme::new(
+            TerminalColor::new(0, 0, 0),
+            TerminalColor::new(255, 255, 255),
+            [TerminalColor::new(0, 0, 0); 16],
+        );
+        let mut state = TerminalThemeState {
+            load_user_config: false,
+            extra_config: "window-padding-y = 4\n".to_owned(),
+            file: None,
+        };
+        let read = |path: &CStr| std::fs::read_to_string(path.to_str().unwrap()).unwrap();
+
+        let mut written = String::new();
+        state
+            .apply_with(&theme, |path| {
+                written = read(path);
+                true
+            })
+            .expect("theme update should apply");
+        assert!(written.ends_with("palette-generate = true\nwindow-padding-y = 4\n"));
+
+        state.set_extra_config("window-padding-y = 6\n".to_owned());
+        state
+            .apply_with(&theme, |path| {
+                written = read(path);
+                true
+            })
+            .expect("theme update should apply");
+        assert!(written.ends_with("window-padding-y = 6\n"));
+    }
+
+    #[test]
     fn temporary_theme_config_is_removed_when_released() {
         let theme = TerminalTheme::new(
             TerminalColor::new(0, 0, 0),
             TerminalColor::new(255, 255, 255),
             [TerminalColor::new(0, 0, 0); 16],
         );
-        let file = write_theme_config(&theme).expect("theme config should be writable");
+        let file = write_config(Some(&theme), "").expect("theme config should be writable");
         let path = file.path().to_owned();
         assert!(path.exists());
 
