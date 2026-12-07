@@ -113,6 +113,16 @@ options.clipboard_approval = Some(Arc::new(|request| {
 
 `NvimOptions::clipboard_approval` exposes the same policy for embedded Neovim.
 
+### Extra configuration
+
+`extra_config` holds Ghostty configuration lines that apply after the colors,
+also when a theme update rebuilds the configuration.
+`TerminalThemeState::set_extra_config` changes them for the next update.
+
+```rust,ignore
+options.extra_config = "window-padding-x = 8\nwindow-padding-y = 8\n".into();
+```
+
 ## Neovim
 
 ```rust,ignore
